@@ -1,0 +1,18 @@
+[package]
+name = "dedupe-copy"
+version = "0.1.0"
+edition = "2021"
+description = "Find duplicate files in a directory by SHA-256 content hash. Reports removable copies, never deletes."
+license = "MIT"
+readme = "README.md"
+keywords = ["dedupe", "duplicate", "sha256", "files", "cli"]
+categories = ["command-line-utilities", "filesystem"]
+
+[dependencies]
+# Intentionally empty: the tool uses only the Rust standard library.
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
