@@ -1,4 +1,5 @@
 # dedupe-copy
+[![Sponsor](https://img.shields.io/badge/Sponsor-KastamonuAyisi-ff69b4?logo=github&style=flat-square)](https://github.com/sponsors/KastamonuAyisi) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 **Find duplicate files in a folder by SHA-256 content hash.**
 
