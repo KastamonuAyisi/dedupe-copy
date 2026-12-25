@@ -375,8 +375,25 @@ pub fn scan(roots: &[PathBuf]) -> Report {
             Err(err) => eprintln!("warning: cannot access {}: {}", root.display(), err),
         }
     }
-    files.sort();
-    files.dedup();
+    // A single directory entry may have several path spellings (e.g. an
+    // absolute path and a relative path, or a path containing ..). Counting
+    // those spellings as separate copies could recommend removing the only file.
+    // Keep the shallowest spelling, then the lexical first spelling, consistent
+    // with the existing keep rule. Skip aliases whose identity cannot be resolved.
+    files.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    let mut canonical_paths = std::collections::BTreeSet::new();
+    files.retain(|path| match fs::canonicalize(path) {
+        Ok(canonical) => canonical_paths.insert(canonical),
+        Err(err) => {
+            eprintln!("warning: cannot resolve {}: {}", path.display(), err);
+            false
+        }
+    });
 
     let files_scanned = files.len();
     let mut hashed = 0usize;
@@ -596,6 +613,28 @@ mod tests {
         let path = dir.join(name);
         fs::write(&path, content).expect("write scratch file");
         path
+    }
+
+    #[test]
+    fn scan_does_not_report_the_same_entry_via_distinct_path_spellings() {
+        let dir = scratch_dir("alias");
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let real = write_scratch(&dir, "sole.txt", b"same bytes");
+        let alias = sub.join("..").join("sole.txt");
+        assert_ne!(real, alias);
+        let report = scan(&[real.clone(), alias.clone(), dir.clone()]);
+        assert_eq!(report.files_scanned, 1);
+        assert_eq!(report.files_hashed, 0);
+        assert!(report.groups.is_empty());
+        assert_eq!(report.reclaimable_bytes(), 0);
+
+        let copy = write_scratch(&dir, "copy.txt", b"same bytes");
+        let report = scan(&[alias, real, copy]);
+        assert_eq!(report.files_scanned, 2);
+        assert_eq!(report.groups.len(), 1);
+        assert_eq!(report.removable_count(), 1);
+        assert_eq!(report.reclaimable_bytes(), 10);
     }
 
     #[test]
