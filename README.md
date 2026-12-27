@@ -116,6 +116,8 @@ dedupe-copy ./photos ./archive ./usb-backup | tee duplicates.txt
 - `0` — scan completed (whether or not duplicates were found).
 - `1` — invalid arguments, unreadable path, or an I/O error while reading a file.
 
+An incomplete scan exits with `1` and prints no removal recommendations or confirmation prompt, even when other paths were read successfully.
+
 ## Development
 
 ```sh
