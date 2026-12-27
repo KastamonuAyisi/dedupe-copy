@@ -249,6 +249,8 @@ pub struct Report {
     pub files_hashed: usize,
     /// Duplicate groups, sorted by size (desc) then hash.
     pub groups: Vec<DupGroup>,
+    /// Number of I/O or file-type changes that prevented a complete scan.
+    pub scan_errors: usize,
 }
 
 impl Report {
@@ -266,21 +268,32 @@ impl Report {
 
 /// Recursively collect regular files below `root`. Symlinks are skipped so the
 /// walk can never loop, and unreadable entries are reported on stderr.
-pub fn collect_files(root: &Path, out: &mut Vec<PathBuf>) {
+pub fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> usize {
+    let mut errors = 0;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) => {
                 eprintln!("warning: cannot read directory {}: {}", dir.display(), err);
+                errors += 1;
                 continue;
             }
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    eprintln!("warning: cannot read entry in {}: {}", dir.display(), err);
+                    errors += 1;
+                    continue;
+                }
+            };
             let file_type = match entry.file_type() {
                 Ok(ft) => ft,
                 Err(err) => {
                     eprintln!("warning: cannot inspect {}: {}", entry.path().display(), err);
+                    errors += 1;
                     continue;
                 }
             };
@@ -294,6 +307,7 @@ pub fn collect_files(root: &Path, out: &mut Vec<PathBuf>) {
             }
         }
     }
+    errors
 }
 
 /// Stream a file through SHA-256 without loading it fully into memory.
@@ -324,12 +338,21 @@ fn keep_rank(path: &Path) -> (usize, PathBuf) {
 /// hashed, which keeps the scan cheap on large trees. The result is fully
 /// deterministic: paths inside a group are sorted, groups are sorted by size
 /// descending and then by hash.
-pub fn find_duplicates(files: &[PathBuf], hashed_counter: &mut usize) -> Vec<DupGroup> {
+pub fn find_duplicates(files: &[PathBuf], hashed_counter: &mut usize, errors: &mut usize) -> Vec<DupGroup> {
     let mut by_size: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
     for path in files {
         let size = match fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() => meta.len(),
-            _ => continue,
+            Ok(_) => {
+                eprintln!("warning: no longer a regular file: {}", path.display());
+                *errors += 1;
+                continue;
+            }
+            Err(err) => {
+                eprintln!("warning: cannot inspect {}: {}", path.display(), err);
+                *errors += 1;
+                continue;
+            }
         };
         by_size.entry(size).or_default().push(path.clone());
     }
@@ -344,7 +367,10 @@ pub fn find_duplicates(files: &[PathBuf], hashed_counter: &mut usize) -> Vec<Dup
             *hashed_counter += 1;
             match hash_file(&path) {
                 Ok(digest) => by_hash.entry(to_hex(&digest)).or_default().push(path),
-                Err(err) => eprintln!("warning: cannot hash {}: {}", path.display(), err),
+                Err(err) => {
+                    eprintln!("warning: cannot hash {}: {}", path.display(), err);
+                    *errors += 1;
+                }
             }
         }
         for (hash, mut members) in by_hash {
@@ -367,12 +393,16 @@ pub fn find_duplicates(files: &[PathBuf], hashed_counter: &mut usize) -> Vec<Dup
 /// Scan the given roots and build the report.
 pub fn scan(roots: &[PathBuf]) -> Report {
     let mut files: Vec<PathBuf> = Vec::new();
+    let mut errors = 0;
     for root in roots {
         match fs::symlink_metadata(root) {
-            Ok(meta) if meta.is_dir() => collect_files(root, &mut files),
+            Ok(meta) if meta.is_dir() => errors += collect_files(root, &mut files),
             Ok(meta) if meta.is_file() => files.push(root.clone()),
             Ok(_) => {}
-            Err(err) => eprintln!("warning: cannot access {}: {}", root.display(), err),
+            Err(err) => {
+                eprintln!("warning: cannot access {}: {}", root.display(), err);
+                errors += 1;
+            }
         }
     }
     // A single directory entry may have several path spellings (e.g. an
@@ -391,18 +421,20 @@ pub fn scan(roots: &[PathBuf]) -> Report {
         Ok(canonical) => canonical_paths.insert(canonical),
         Err(err) => {
             eprintln!("warning: cannot resolve {}: {}", path.display(), err);
+            errors += 1;
             false
         }
     });
 
     let files_scanned = files.len();
     let mut hashed = 0usize;
-    let groups = find_duplicates(&files, &mut hashed);
+    let groups = find_duplicates(&files, &mut hashed, &mut errors);
 
     Report {
         files_scanned,
         files_hashed: hashed,
         groups,
+        scan_errors: errors,
     }
 }
 
@@ -561,20 +593,11 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut existing = 0usize;
-    for path in &opts.paths {
-        if fs::symlink_metadata(path).is_err() {
-            eprintln!("error: path does not exist or is not readable: {}", path.display());
-        } else {
-            existing += 1;
-        }
-    }
-    if existing == 0 {
-        eprintln!("error: none of the given paths could be read");
+    let report = scan(&opts.paths);
+    if report.scan_errors != 0 {
+        eprintln!("error: scan incomplete ({} error(s)); no removal recommendations printed.", report.scan_errors);
         return ExitCode::FAILURE;
     }
-
-    let report = scan(&opts.paths);
     print_report(&report);
 
     if opts.delete_on_confirm {
@@ -709,7 +732,9 @@ mod tests {
             b1.clone(),
             c1.clone(),
         ];
-        let groups = find_duplicates(&files, &mut hashed);
+        let mut errors = 0;
+        let groups = find_duplicates(&files, &mut hashed, &mut errors);
+        assert_eq!(errors, 0);
 
         assert_eq!(groups.len(), 1, "exactly one duplicate group expected");
         let group = &groups[0];
@@ -731,7 +756,9 @@ mod tests {
         let other = write_scratch(&dir, "other.bin", b"x");
 
         let mut hashed = 0usize;
-        let groups = find_duplicates(&[e1.clone(), e2.clone(), other.clone()], &mut hashed);
+        let mut errors = 0;
+        let groups = find_duplicates(&[e1.clone(), e2.clone(), other.clone()], &mut hashed, &mut errors);
+        assert_eq!(errors, 0);
 
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].size, 0);
